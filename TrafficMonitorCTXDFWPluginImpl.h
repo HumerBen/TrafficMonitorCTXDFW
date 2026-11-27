@@ -9,7 +9,7 @@
 // 用法：
 //   - 在 TrafficMonitor 显示区显示「虚」字（插件项默认排在「英」等内置输入法项的右边）。
 //   - 「虚」字状态着色：检测到「拖动只剩虚线框」→ 高亮(亮红)；未被处理(被压制) → 变暗(灰)；
-//     正常开启 → 用户设置色（默认绿）。
+//     正常开启 → 用户设置色（深色/浅色模式 2 套配色）。
 //   - 双击「虚」字 → 按需修复（正常则不修复，仅提示）；显示项右键 → 宿主菜单（立即修复 / 自动修复 / 诊断详情）。
 //   - 开启「自动修复」后，宿主每秒调用的 DataRequired() 会替你守护：Citrix 一关掉就秒恢复。
 class CDragFullPlugin : public ITMPlugin {
@@ -33,15 +33,17 @@ public:
     // ---- 供显示项 / 命令调用的辅助方法 ----
     DragState GetState() const { return m_state; }
     const wchar_t* StateText() const;   // L"开" / L"关" / L"被压制"
-    COLORREF StateColor() const;        // 按状态着色：高亮(亮红) / 变暗(灰) / 用户色
+    COLORREF StateColor(bool darkMode) const;  // 按状态/主题着色：高亮(亮红) / 变暗(灰) / 对应用户配色
     void FixNow();                      // 立即执行一次修复
     void FixNowIfNeeded();              // 双击“虚”字：仅异常时修复，正常则提示无需修复
     bool IsAutoFix() const { return m_autoFix; }
     void SetAutoFix(bool v);
 
     // ---- 设置项访问 ----
-    COLORREF GetIconColor() const { return m_iconColor; }
-    void SetIconColor(COLORREF c) { m_iconColor = c; }
+    // 2 套配色：深色模式 / 浅色模式
+    enum class TextColorSlot { Dark, Light };
+    COLORREF GetTextColor(TextColorSlot slot) const;
+    void SetTextColor(TextColorSlot slot, COLORREF c);
     int GetCheckInterval() const { return m_checkIntervalSec; }
     void SetCheckInterval(int s) { m_checkIntervalSec = s; }
     void MarkOptionChanged() { m_settingsResult = ITMPlugin::OR_OPTION_CHANGED; }
@@ -86,8 +88,9 @@ private:
     ULONGLONG m_cycle = 0;              // DataRequired 调用计数
     DragState m_lastTooltipState = DragState::Unknown;
 
-    // 设置项
-    COLORREF m_iconColor = RGB(60, 180, 75);  // “虚”图标颜色（用户可在设置中调整）
+    // 设置项：文字颜色（深色模式 D7D7D7 / 浅色模式 3C3C3C）
+    COLORREF m_colorDark  = RGB(0xD7, 0xD7, 0xD7);  // 深色模式
+    COLORREF m_colorLight = RGB(0x3C, 0x3C, 0x3C);  // 浅色模式
     int m_checkIntervalSec = 60;             // 自动检查间隔（秒），默认 1 分钟
     std::wstring m_iconFontName = L"微软雅黑";  // “虚”字字体
     bool        m_iconFontBold  = false;       // “虚”字是否粗体

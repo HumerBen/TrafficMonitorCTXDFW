@@ -42,7 +42,7 @@ int CDragFullItem::GetItemWidthEx(void* hDC) const {
     return sz.cx + 10;   // 左右内边距
 }
 
-void CDragFullItem::DrawItem(void* hDC, int x, int y, int w, int h, bool /*dark_mode*/) {
+void CDragFullItem::DrawItem(void* hDC, int x, int y, int w, int h, bool dark_mode) {
     HDC dc = reinterpret_cast<HDC>(hDC);
     if (!dc)
         return;
@@ -50,8 +50,9 @@ void CDragFullItem::DrawItem(void* hDC, int x, int y, int w, int h, bool /*dark_
     int saved = SaveDC(dc);
     SetBkMode(dc, TRANSPARENT);   // 透明背景，沿用宿主底色
 
-    // “虚”字颜色按状态着色：检测到只剩虚线框→高亮红；未处理(被压制)→变暗灰；正常→用户设置色
-    COLORREF iconColor = g_plugin.StateColor();
+    // “虚”字颜色按状态着色：检测到只剩虚线框→高亮红；未处理(被压制)→变暗灰；
+    // 正常→按宿主深色模式选对应用户配色
+    COLORREF iconColor = g_plugin.StateColor(dark_mode);
 
     // 按用户设置的字体 / 粗体 / 字号绘制“虚”字
     HFONT hFont = g_plugin.CreateIconFont();

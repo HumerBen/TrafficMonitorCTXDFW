@@ -7,27 +7,30 @@
 #include <cwchar>       // wcstoul / _wtoi
 
 // 设置对话框控件 ID
-#define IDC_S_CHOOSECOLOR  2001
-#define IDC_S_PREVIEW      2002
+#define IDC_S_COLOR_DARK   2011   // 深色模式 色块
+#define IDC_S_COLOR_LIGHT  2012   // 浅色模式 色块
 #define IDC_S_AUTOFIX      2003
 #define IDC_S_INTERVAL     2004
 #define IDC_S_APPLY        2005
 #define IDC_S_FONTBTN      2006   // “虚”字字体按钮（打开系统字体对话框）
-#define IDC_S_PREVIEW2     2009
 #define IDC_S_CHAR         2010   // 自定义显示字输入框
+#define IDC_S_PRESET       2015   // 恢复默认配色
+
+// 颜色槽索引（顺序与 TextColorSlot 一致）
+enum ColorIndex { CI_DARK = 0, CI_LIGHT, CI_COUNT };
 
 // 设置对话框的工作数据（Apply 前暂存，Cancel 可丢弃）
 struct DlgData {
-    COLORREF color;
+    COLORREF colors[CI_COUNT];      // 2 套文字颜色（深色/浅色）
+    HBRUSH  brushes[CI_COUNT];      // 色块按钮背景画刷
     int     interval;
     bool    autoFix;
-    HBRUSH  brush;
     HFONT   font;        // 设置界面统一字体（微软雅黑），对话框销毁时释放
     std::wstring fontName;
     bool    bold;
     int     fontSize;
-    HFONT   iconFont;    // “虚”字预览字体，WM_DESTROY 释放
-    std::wstring xuChar; // 自定义显示字（预览/应用共用）
+    HFONT   iconFont;    // 预览字体，WM_DESTROY 释放
+    std::wstring xuChar; // 自定义显示字
     bool    suppressChar = false;  // EN_CHANGE 重入保护
 };
 
@@ -66,6 +69,39 @@ static COLORREF ParseHexColor(const wchar_t* s, COLORREF def) {
     return RGB(r, g, b);
 }
 
+// 格式化 RRGGBB 十六进制字符串
+static std::wstring HexColorString(COLORREF c) {
+    wchar_t buf[8];
+    swprintf_s(buf, _countof(buf), L"%02X%02X%02X",
+               GetRValue(c), GetGValue(c), GetBValue(c));
+    return buf;
+}
+
+// 按背景亮度选择色块上的文字颜色（深底白字，浅底黑字）
+static COLORREF ContrastTextColor(COLORREF bg) {
+    int lum = (77 * GetRValue(bg) + 150 * GetGValue(bg) + 29 * GetBValue(bg)) / 256;
+    return lum > 140 ? RGB(0, 0, 0) : RGB(255, 255, 255);
+}
+
+// 控件 ID ↔ 颜色槽索引
+static int ColorSlotFromId(int id) {
+    switch (id) {
+        case IDC_S_COLOR_DARK:  return CI_DARK;
+        case IDC_S_COLOR_LIGHT: return CI_LIGHT;
+        default: return -1;
+    }
+}
+static int ColorIdFromSlot(int slot) {
+    switch (slot) {
+        case CI_DARK:  return IDC_S_COLOR_DARK;
+        case CI_LIGHT: return IDC_S_COLOR_LIGHT;
+        default: return 0;
+    }
+}
+static const COLORREF kDefaultColors[CI_COUNT] = {
+    RGB(0xD7, 0xD7, 0xD7), RGB(0x3C, 0x3C, 0x3C)
+};
+
 // 将当前对话框设置写回插件并落盘（确认 / 应用 共用）
 static void ApplySettings(HWND hDlg, DlgData* dlg) {
     wchar_t buf[16] = {0};
@@ -76,7 +112,8 @@ static void ApplySettings(HWND hDlg, DlgData* dlg) {
 
     bool af = (IsDlgButtonChecked(hDlg, IDC_S_AUTOFIX) == BST_CHECKED);
 
-    g_plugin.SetIconColor(dlg->color);
+    for (int i = 0; i < CI_COUNT; ++i)
+        g_plugin.SetTextColor(static_cast<CDragFullPlugin::TextColorSlot>(i), dlg->colors[i]);
     g_plugin.SetCheckInterval(iv);
     g_plugin.SetAutoFix(af);     // SetAutoFix 内部已 SaveConfig
 
@@ -129,12 +166,35 @@ static void UpdateFontBtnText(HWND hDlg, DlgData* dlg) {
     SetWindowTextW(GetDlgItem(hDlg, IDC_S_FONTBTN), txt);
 }
 
-// 依据 DlgData 当前字体设置重建“虚”字预览并更新字体按钮文本
+// 预览区矩形（客户区坐标），深色/浅色两块
+static const RECT kPreviewDark  = {150, 168, 290, 232};
+static const RECT kPreviewLight = {310, 168, 450, 232};
+
+// 依据 DlgData 当前字体设置重建预览字体并更新字体按钮文本
 static void UpdateIconPreviewFont(HWND hDlg, DlgData* dlg) {
     if (dlg->iconFont) DeleteObject(dlg->iconFont);
     dlg->iconFont = MakeIconFont(dlg->fontName, dlg->bold, dlg->fontSize);
-    InvalidateRect(GetDlgItem(hDlg, IDC_S_PREVIEW2), nullptr, TRUE);
     UpdateFontBtnText(hDlg, dlg);
+    InvalidateRect(hDlg, nullptr, TRUE);
+}
+
+// 自绘预览面板：深色/浅色背景上用对应配色居中绘制显示字
+static void DrawPreviewPanel(HDC dc, const RECT& rc, COLORREF bg,
+                             COLORREF fg, const wchar_t* text, HFONT font) {
+    HBRUSH brush = CreateSolidBrush(bg);
+    FillRect(dc, &rc, brush);
+    DeleteObject(brush);
+    HBRUSH frame = (HBRUSH)GetStockObject(GRAY_BRUSH);
+    FrameRect(dc, &rc, frame);
+
+    RECT textRect = rc;   // DrawText 会修改矩形，须传非常量副本
+    HFONT oldFont = (HFONT)SelectObject(dc, font);
+    int oldMode = SetBkMode(dc, TRANSPARENT);
+    COLORREF oldColor = SetTextColor(dc, fg);
+    DrawTextW(dc, text, -1, &textRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SetTextColor(dc, oldColor);
+    SetBkMode(dc, oldMode);
+    SelectObject(dc, oldFont);
 }
 
 // 创建设置对话框的所有子控件并初始化
@@ -142,69 +202,79 @@ static void BuildSettingsControls(HWND hDlg) {
     HINSTANCE hInst = GetModuleHandle(nullptr);
 
     DlgData* dlg = new DlgData{};
-    dlg->color    = g_plugin.GetIconColor();
     dlg->interval = g_plugin.GetCheckInterval();
     dlg->autoFix  = g_plugin.IsAutoFix();
-    dlg->brush    = CreateSolidBrush(dlg->color);
     dlg->fontName = g_plugin.GetIconFontName();
     dlg->bold     = g_plugin.GetIconFontBold();
     dlg->fontSize = g_plugin.GetIconFontSize();
     dlg->xuChar   = g_plugin.GetIconChar();
     dlg->iconFont = MakeIconFont(dlg->fontName, dlg->bold, dlg->fontSize);
+    for (int i = 0; i < CI_COUNT; ++i) {
+        dlg->colors[i]  = g_plugin.GetTextColor(static_cast<CDragFullPlugin::TextColorSlot>(i));
+        dlg->brushes[i] = CreateSolidBrush(dlg->colors[i]);
+    }
     SetWindowLongPtrW(hDlg, GWLP_USERDATA, (LONG_PTR)dlg);
 
-    CreateWindowExW(0, L"STATIC", L"图标颜色：",
-        WS_CHILD | WS_VISIBLE | SS_LEFT, 18, 28, 140, 30, hDlg, nullptr, hInst, nullptr);
-    CreateWindowExW(0, L"STATIC", L"  ",
-        WS_CHILD | WS_VISIBLE | SS_CENTER | SS_SUNKEN, 162, 24, 54, 34, hDlg,
-        (HMENU)(INT_PTR)IDC_S_PREVIEW, hInst, nullptr);
-    CreateWindowExW(0, L"BUTTON", L"选择颜色...",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 230, 22, 120, 38, hDlg,
-        (HMENU)(INT_PTR)IDC_S_CHOOSECOLOR, hInst, nullptr);
+    // —— 文字颜色：深色模式 / 浅色模式 ——
+    CreateWindowExW(0, L"STATIC", L"文字颜色：",
+        WS_CHILD | WS_VISIBLE | SS_LEFT, 20, 18, 140, 26, hDlg, nullptr, hInst, nullptr);
+    CreateWindowExW(0, L"STATIC", L"深色模式",
+        WS_CHILD | WS_VISIBLE | SS_CENTER, 150, 48, 140, 24, hDlg, nullptr, hInst, nullptr);
+    CreateWindowExW(0, L"STATIC", L"浅色模式",
+        WS_CHILD | WS_VISIBLE | SS_CENTER, 310, 48, 140, 24, hDlg, nullptr, hInst, nullptr);
 
+    const int colorIds[CI_COUNT] = {IDC_S_COLOR_DARK, IDC_S_COLOR_LIGHT};
+    const int colorX[CI_COUNT]   = {150, 310};
+    const int colorY[CI_COUNT]   = {80, 80};
+    for (int i = 0; i < CI_COUNT; ++i) {
+        CreateWindowExW(0, L"BUTTON", HexColorString(dlg->colors[i]).c_str(),
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+            colorX[i], colorY[i], 140, 34, hDlg,
+            (HMENU)(INT_PTR)colorIds[i], hInst, nullptr);
+    }
+
+    CreateWindowExW(0, L"STATIC", L"预览：",
+        WS_CHILD | WS_VISIBLE | SS_LEFT, 20, 180, 110, 30, hDlg, nullptr, hInst, nullptr);
+    // 预览区（深色/浅色两块）由对话框 WM_PAINT 自绘
+
+    // —— 显示字（汉字或英文字母，最多 3 个，实时规范化）——
+    CreateWindowExW(0, L"STATIC", L"显示字：",
+        WS_CHILD | WS_VISIBLE | SS_LEFT, 20, 240, 80, 28, hDlg, nullptr, hInst, nullptr);
+    CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", dlg->xuChar.c_str(),
+        WS_CHILD | WS_VISIBLE | ES_CENTER | ES_AUTOHSCROLL, 110, 236, 120, 30, hDlg,
+        (HMENU)(INT_PTR)IDC_S_CHAR, hInst, nullptr);
+
+    // —— 字体：一个按钮打开系统字体对话框（字体 / 字重 / 字号一起选）——
+    CreateWindowExW(0, L"STATIC", L"字体：",
+        WS_CHILD | WS_VISIBLE | SS_LEFT, 20, 280, 80, 28, hDlg, nullptr, hInst, nullptr);
+    CreateWindowExW(0, L"BUTTON", L"",
+        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 110, 274, 340, 38, hDlg,
+        (HMENU)(INT_PTR)IDC_S_FONTBTN, hInst, nullptr);
+
+    // —— 守护设置 ——
     CreateWindowExW(0, L"BUTTON", L"自动修复（守护）",
-        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 18, 86, 290, 32, hDlg,
+        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 20, 324, 280, 30, hDlg,
         (HMENU)(INT_PTR)IDC_S_AUTOFIX, hInst, nullptr);
-
     CreateWindowExW(0, L"STATIC", L"检查间隔(秒)：",
-        WS_CHILD | WS_VISIBLE | SS_LEFT, 18, 144, 150, 30, hDlg, nullptr, hInst, nullptr);
+        WS_CHILD | WS_VISIBLE | SS_LEFT, 20, 364, 130, 28, hDlg, nullptr, hInst, nullptr);
     wchar_t iv[16];
     swprintf_s(iv, _countof(iv), L"%d", dlg->interval);
     CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", iv,
-        WS_CHILD | WS_VISIBLE | ES_NUMBER, 174, 140, 74, 34, hDlg,
+        WS_CHILD | WS_VISIBLE | ES_NUMBER, 160, 360, 74, 30, hDlg,
         (HMENU)(INT_PTR)IDC_S_INTERVAL, hInst, nullptr);
 
-    // —— “虚”字外观设置 ——
-    CreateWindowExW(0, L"STATIC", L"显示字：",
-        WS_CHILD | WS_VISIBLE | SS_LEFT, 18, 202, 90, 30, hDlg, nullptr, hInst, nullptr);
-    // 自定义显示字输入框（仅限汉字或英文字母，最多 3 个，实时规范化）
-    CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", dlg->xuChar.c_str(),
-        WS_CHILD | WS_VISIBLE | ES_CENTER | ES_AUTOHSCROLL, 112, 198, 72, 34, hDlg,
-        (HMENU)(INT_PTR)IDC_S_CHAR, hInst, nullptr);
-
-    CreateWindowExW(0, L"STATIC", L"预览：",
-        WS_CHILD | WS_VISIBLE | SS_LEFT, 200, 202, 60, 30, hDlg, nullptr, hInst, nullptr);
-    // “虚”字预览（所见即所得：字体 + 粗体 + 字号 + 颜色 + 自定义字）
-    CreateWindowExW(0, L"STATIC", dlg->xuChar.c_str(),
-        WS_CHILD | WS_VISIBLE | SS_CENTER | SS_SUNKEN, 264, 196, 80, 54, hDlg,
-        (HMENU)(INT_PTR)IDC_S_PREVIEW2, hInst, nullptr);
-
-    // “虚”字字体：一个按钮打开系统字体对话框（字体 / 字重 / 字号一起选）
-    CreateWindowExW(0, L"STATIC", L"字体：",
-        WS_CHILD | WS_VISIBLE | SS_LEFT, 18, 264, 70, 30, hDlg, nullptr, hInst, nullptr);
-    CreateWindowExW(0, L"BUTTON", L"",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 92, 258, 250, 40, hDlg,
-        (HMENU)(INT_PTR)IDC_S_FONTBTN, hInst, nullptr);
-
     // —— 底部按钮 ——
+    CreateWindowExW(0, L"BUTTON", L"恢复默认",
+        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 20, 410, 92, 36, hDlg,
+        (HMENU)(INT_PTR)IDC_S_PRESET, hInst, nullptr);
     CreateWindowExW(0, L"BUTTON", L"应用",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 66, 308, 92, 36, hDlg,
+        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 122, 410, 92, 36, hDlg,
         (HMENU)(INT_PTR)IDC_S_APPLY, hInst, nullptr);
-    CreateWindowExW(0, L"BUTTON", L"确认",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | BS_DEFPUSHBUTTON, 178, 308, 92, 36, hDlg,
+    CreateWindowExW(0, L"BUTTON", L"确定",
+        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | BS_DEFPUSHBUTTON, 224, 410, 92, 36, hDlg,
         (HMENU)(INT_PTR)IDOK, hInst, nullptr);
     CreateWindowExW(0, L"BUTTON", L"取消",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 290, 308, 92, 36, hDlg,
+        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 326, 410, 92, 36, hDlg,
         (HMENU)(INT_PTR)IDCANCEL, hInst, nullptr);
 
     SendMessageW(GetDlgItem(hDlg, IDC_S_AUTOFIX), BM_SETCHECK,
@@ -304,13 +374,23 @@ const wchar_t* CDragFullPlugin::StateText() const {
     }
 }
 
-COLORREF CDragFullPlugin::StateColor() const {
-    // 检测到「拖动只剩虚线框」→ 高亮(亮红)；未被处理(被压制) → 变暗(灰)；正常 → 用户设置色
+COLORREF CDragFullPlugin::GetTextColor(TextColorSlot slot) const {
+    return slot == TextColorSlot::Dark ? m_colorDark : m_colorLight;
+}
+
+void CDragFullPlugin::SetTextColor(TextColorSlot slot, COLORREF c) {
+    if (slot == TextColorSlot::Dark) m_colorDark = c;
+    else                            m_colorLight = c;
+}
+
+COLORREF CDragFullPlugin::StateColor(bool darkMode) const {
+    // 检测到「拖动只剩虚线框」→ 高亮(亮红)；未被处理(被压制) → 变暗(灰)；正常 → 用户配色
     switch (m_state) {
         case DragState::Off:        return RGB(255, 64, 64);   // 高亮：发现异常
         case DragState::Suppressed: return RGB(150, 150, 150); // 变暗：未能处理
-        default:                    return m_iconColor;        // 正常：用户设置色
+        default: break;
     }
+    return darkMode ? m_colorDark : m_colorLight;
 }
 
 void CDragFullPlugin::FixNow() {
@@ -339,7 +419,7 @@ const wchar_t* CDragFullPlugin::GetInfo(PluginInfoIndex index) {
         case TMI_DESCRIPTION: return L"显示并一键修复「拖动窗口只剩虚线框」问题（Citrix 会关闭拖动时显示窗口内容）";
         case TMI_AUTHOR:      return L"Ben";
         case TMI_COPYRIGHT:   return L"Copyright (C) 2026";
-        case TMI_VERSION:     return L"V2026.10.28.1";
+        case TMI_VERSION:     return L"V2026.11.27.2";
         case TMI_URL:         return L"";
         default:              return L"";
     }
@@ -399,9 +479,20 @@ void CDragFullPlugin::LoadConfig(const std::wstring& config_dir) {
     GetPrivateProfileStringW(L"Settings", L"AutoFix", L"0", buf, 16, ini);
     m_autoFix = (buf[0] == L'1');
 
-    // 图标颜色：以 RRGGBB 十六进制存储，默认绿
-    GetPrivateProfileStringW(L"Settings", L"IconColor", L"3CB44B", buf, 16, ini);
-    m_iconColor = ParseHexColor(buf, RGB(60, 180, 75));
+    // 文字颜色：深色/浅色 2 套，以 RRGGBB 十六进制存储
+    // 兼容上一版 EnColorDark/EnColorLight（其值正好对应新默认的 D7D7D7/3C3C3C）
+    static const wchar_t* kColorKeys[CI_COUNT] = { L"TextColorDark", L"TextColorLight" };
+    static const wchar_t* kOldKeys[CI_COUNT]   = { L"EnColorDark",   L"EnColorLight" };
+    COLORREF* slots[CI_COUNT] = { &m_colorDark, &m_colorLight };
+    for (int i = 0; i < CI_COUNT; ++i) {
+        wchar_t cb[16] = {0};
+        if (GetPrivateProfileStringW(L"Settings", kColorKeys[i], L"", cb, 16, ini) > 0)
+            *slots[i] = ParseHexColor(cb, kDefaultColors[i]);
+        else if (GetPrivateProfileStringW(L"Settings", kOldKeys[i], L"", cb, 16, ini) > 0)
+            *slots[i] = ParseHexColor(cb, kDefaultColors[i]);
+        else
+            *slots[i] = kDefaultColors[i];
+    }
 
     // 检查间隔（秒），默认 60，限制合理范围
     int iv = GetPrivateProfileIntW(L"Settings", L"CheckInterval", 60, ini);
@@ -435,10 +526,14 @@ void CDragFullPlugin::SaveConfig() const {
     WritePrivateProfileStringW(L"Settings", L"AutoFix",
                                m_autoFix ? L"1" : L"0", ini);
 
-    wchar_t col[8];
-    swprintf_s(col, _countof(col), L"%02X%02X%02X",
-               GetRValue(m_iconColor), GetGValue(m_iconColor), GetBValue(m_iconColor));
-    WritePrivateProfileStringW(L"Settings", L"IconColor", col, ini);
+    static const wchar_t* kColorKeys[CI_COUNT] = { L"TextColorDark", L"TextColorLight" };
+    const COLORREF colors[CI_COUNT] = { m_colorDark, m_colorLight };
+    for (int i = 0; i < CI_COUNT; ++i)
+        WritePrivateProfileStringW(L"Settings", kColorKeys[i],
+                                   HexColorString(colors[i]).c_str(), ini);
+    // 兼容更早版本：保留 IconColor（深色）
+    WritePrivateProfileStringW(L"Settings", L"IconColor",
+                               HexColorString(m_colorDark).c_str(), ini);
 
     wchar_t iv[8];
     swprintf_s(iv, _countof(iv), L"%d", m_checkIntervalSec);
@@ -521,34 +616,45 @@ INT_PTR CALLBACK CDragFullPlugin::SettingsDlgProc(HWND hDlg, UINT msg,
         DlgData* dlg = (DlgData*)GetWindowLongPtrW(hDlg, GWLP_USERDATA);
 
         if (id == IDC_S_CHAR && code == EN_CHANGE && dlg && !dlg->suppressChar) {
-            // 实时限制为单个汉字：丢弃非汉字、仅保留第一个汉字
+            // 实时规范化：仅保留汉字或英文字母，最多 3 个
             dlg->suppressChar = true;
             wchar_t buf[64]; GetWindowTextW(GetDlgItem(hDlg, IDC_S_CHAR), buf, _countof(buf));
             std::wstring norm = NormalizeIconText(buf);
             if (norm != std::wstring(buf))
                 SetWindowTextW(GetDlgItem(hDlg, IDC_S_CHAR), norm.c_str());
-            const wchar_t* pv = norm.empty() ? L"虚" : norm.c_str();
-            SetWindowTextW(GetDlgItem(hDlg, IDC_S_PREVIEW2), pv);   // 预览实时跟随
             dlg->xuChar = norm.empty() ? L"虚" : norm;
             dlg->suppressChar = false;
-        } else if (code == BN_CLICKED) {
-            if (id == IDC_S_CHOOSECOLOR) {
+        } else if (code == BN_CLICKED && dlg) {
+            int slot = ColorSlotFromId(id);
+            if (slot >= 0) {
                 CHOOSECOLORW cc{};
                 static COLORREF custColors[16] = {0};
                 cc.lStructSize  = sizeof(cc);
                 cc.hwndOwner    = hDlg;
                 cc.lpCustColors = custColors;
-                cc.rgbResult    = dlg->color;
+                cc.rgbResult    = dlg->colors[slot];
                 cc.Flags        = CC_FULLOPEN | CC_RGBINIT;
                 if (ChooseColorW(&cc)) {
-                    dlg->color = cc.rgbResult;
-                    if (dlg->brush) DeleteObject(dlg->brush);
-                    dlg->brush = CreateSolidBrush(dlg->color);
-                    InvalidateRect(GetDlgItem(hDlg, IDC_S_PREVIEW), nullptr, TRUE);
-                    InvalidateRect(GetDlgItem(hDlg, IDC_S_PREVIEW2), nullptr, TRUE);
+                    dlg->colors[slot] = cc.rgbResult;
+                    if (dlg->brushes[slot]) DeleteObject(dlg->brushes[slot]);
+                    dlg->brushes[slot] = CreateSolidBrush(dlg->colors[slot]);
+                    HWND btn = GetDlgItem(hDlg, id);
+                    SetWindowTextW(btn, HexColorString(dlg->colors[slot]).c_str());
+                    InvalidateRect(btn, nullptr, TRUE);
+                    InvalidateRect(hDlg, nullptr, TRUE);   // 预览同步重绘
                 }
+            } else if (id == IDC_S_PRESET) {
+                for (int i = 0; i < CI_COUNT; ++i) {
+                    dlg->colors[i] = kDefaultColors[i];
+                    if (dlg->brushes[i]) DeleteObject(dlg->brushes[i]);
+                    dlg->brushes[i] = CreateSolidBrush(dlg->colors[i]);
+                    HWND btn = GetDlgItem(hDlg, ColorIdFromSlot(i));
+                    SetWindowTextW(btn, HexColorString(dlg->colors[i]).c_str());
+                    InvalidateRect(btn, nullptr, TRUE);
+                }
+                InvalidateRect(hDlg, nullptr, TRUE);
             } else if (id == IDC_S_FONTBTN) {
-                // 系统字体对话框：一次选定字体 / 字重 / 字号（参考输入法状态插件样式）
+                // 系统字体对话框：一次选定字体 / 字重 / 字号
                 LOGFONTW lf{};
                 wcsncpy_s(lf.lfFaceName, dlg->fontName.c_str(), _TRUNCATE);
                 lf.lfHeight  = -MulDiv(dlg->fontSize, ScreenDpi(), 72);
@@ -580,20 +686,43 @@ INT_PTR CALLBACK CDragFullPlugin::SettingsDlgProc(HWND hDlg, UINT msg,
         return 0;
     }
 
-    case WM_CTLCOLORSTATIC: {
-        HWND hCtrl = (HWND)lParam;
+    case WM_DRAWITEM: {
+        DRAWITEMSTRUCT* dis = (DRAWITEMSTRUCT*)lParam;
         DlgData* dlg = (DlgData*)GetWindowLongPtrW(hDlg, GWLP_USERDATA);
-        if (hCtrl == GetDlgItem(hDlg, IDC_S_PREVIEW)) {
-            SetBkColor((HDC)wParam, dlg->color);
-            return (INT_PTR)dlg->brush;
-        }
-        if (hCtrl == GetDlgItem(hDlg, IDC_S_PREVIEW2)) {   // “虚”字预览
-            if (dlg->iconFont) SelectObject((HDC)wParam, dlg->iconFont);
-            SetBkColor((HDC)wParam, RGB(255, 255, 255));
-            SetTextColor((HDC)wParam, dlg->color);
-            return (INT_PTR)GetStockObject(WHITE_BRUSH);
+        int slot = ColorSlotFromId((int)dis->CtlID);
+        if (dlg && slot >= 0) {
+            FillRect(dis->hDC, &dis->rcItem, dlg->brushes[slot]);
+            wchar_t hex[16];
+            swprintf_s(hex, _countof(hex), L"%02X%02X%02X",
+                       GetRValue(dlg->colors[slot]), GetGValue(dlg->colors[slot]),
+                       GetBValue(dlg->colors[slot]));
+            HFONT oldFont = (HFONT)SelectObject(dis->hDC, dlg->font);
+            int oldMode = SetBkMode(dis->hDC, TRANSPARENT);
+            COLORREF oldColor = ::SetTextColor(dis->hDC, ContrastTextColor(dlg->colors[slot]));
+            DrawTextW(dis->hDC, hex, -1, &dis->rcItem, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            ::SetTextColor(dis->hDC, oldColor);
+            SetBkMode(dis->hDC, oldMode);
+            SelectObject(dis->hDC, oldFont);
+            if (dis->itemState & ODS_FOCUS)
+                DrawFocusRect(dis->hDC, &dis->rcItem);
+            return TRUE;
         }
         break;
+    }
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hDlg, &ps);
+        DlgData* dlg = (DlgData*)GetWindowLongPtrW(hDlg, GWLP_USERDATA);
+        if (dlg && dlg->iconFont) {
+            const wchar_t* text = dlg->xuChar.empty() ? L"虚" : dlg->xuChar.c_str();
+            DrawPreviewPanel(dc, kPreviewDark, RGB(40, 40, 40),
+                             dlg->colors[CI_DARK], text, dlg->iconFont);
+            DrawPreviewPanel(dc, kPreviewLight, RGB(255, 255, 255),
+                             dlg->colors[CI_LIGHT], text, dlg->iconFont);
+        }
+        EndPaint(hDlg, &ps);
+        return 0;
     }
 
     case WM_CLOSE:
@@ -603,8 +732,9 @@ INT_PTR CALLBACK CDragFullPlugin::SettingsDlgProc(HWND hDlg, UINT msg,
     case WM_DESTROY: {
         DlgData* dlg = (DlgData*)GetWindowLongPtrW(hDlg, GWLP_USERDATA);
         if (dlg) {
-            if (dlg->brush) DeleteObject(dlg->brush);
-            if (dlg->font)  DeleteObject(dlg->font);
+            for (int i = 0; i < CI_COUNT; ++i)
+                if (dlg->brushes[i]) DeleteObject(dlg->brushes[i]);
+            if (dlg->font)     DeleteObject(dlg->font);
             if (dlg->iconFont) DeleteObject(dlg->iconFont);
             delete dlg;
             SetWindowLongPtrW(hDlg, GWLP_USERDATA, 0);
@@ -628,8 +758,8 @@ ITMPlugin::OptionReturn CDragFullPlugin::ShowOptionsDialog(void* hParent) {
     HWND hParentWnd = reinterpret_cast<HWND>(hParent);
     int sw = GetSystemMetrics(SM_CXSCREEN);
     int sh = GetSystemMetrics(SM_CYSCREEN);
-    // 客户区 420x356（宽松间距），用 AdjustWindowRect 补上标题栏/边框——否则底部按钮会被裁掉
-    RECT wr = {0, 0, 420, 356};
+    // 客户区 470x460（2 色块 + 深浅预览 + 底部按钮），用 AdjustWindowRect 补上标题栏/边框
+    RECT wr = {0, 0, 470, 460};
     AdjustWindowRect(&wr, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE);
     int w = wr.right - wr.left;
     int h = wr.bottom - wr.top;
